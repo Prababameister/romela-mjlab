@@ -10,6 +10,7 @@ from mjlab.sensor import ContactSensor
 from mjlab.sensor.terrain_height_sensor import TerrainHeightSensor
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 
+from mjlab.managers import RewardTermCfg
 
 
 if TYPE_CHECKING:
@@ -31,6 +32,29 @@ def com_body_offset(
 ) -> torch.Tensor:
     body_id = asset_cfg.body_ids
     return env.sim.model.body_ipos[:, body_id, :].flatten(start_dim=1)  # [B, 3]
+
+
+def angular_velocity_penalty(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+) -> torch.Tensor:
+  """Penalize whole-body angular momentum to encourage natural arm swing."""
+  angvel_sensor = env.scene[sensor_name]
+  angvel = angvel_sensor.data
+  angvel_magnitude_sq = torch.sum(torch.square(angvel), dim=-1)
+  angvel_magnitude = torch.sqrt(angvel_magnitude_sq)
+  env.extras["log"]["Metrics/angular_momentum_mean"] = torch.mean(angvel_magnitude)
+  return angvel_magnitude_sq
+
+
+def self_collision_cost(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
+  """Penalize self-collisions.
+
+  Returns the number of self-collisions detected by the specified contact sensor.
+  """
+  sensor: ContactSensor = env.scene[sensor_name]
+  assert sensor.data.found is not None
+  return sensor.data.found.squeeze(-1)
 
 
 # External forces
@@ -78,7 +102,6 @@ def foot_contact_forces(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tenso
   assert sensor_data.force is not None
   forces_flat = sensor_data.force.flatten(start_dim=1)  # [B, N*3]
   return torch.sign(forces_flat) * torch.log1p(torch.abs(forces_flat))
-
 
 class gait_clock:
   """Gait clock observation - sin/cos of gait phase like Booster.

@@ -87,6 +87,42 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
     debug_vis=True,
   )
 
+  self_collision_cfg = ContactSensorCfg(
+    name="self_collision",
+    primary=ContactMatch(mode="subtree", pattern="Waist", entity="robot"),
+    secondary=ContactMatch(mode="subtree", pattern="Waist", entity="robot"),
+    fields=("found",),
+    reduce="none",
+    num_slots=1,
+  )
+
+  illegal_contact_cfg = ContactSensorCfg(
+    name="illegal_contact",
+    primary=ContactMatch(
+      mode="body",
+      pattern="|".join(ILLEGAL_CONTACT_BODY_NAMES),
+      entity="robot",
+    ),
+    secondary=ContactMatch(mode="body", pattern="terrain"),
+    fields=("found", "force"),
+    reduce="netforce",
+    num_slots=1,
+  )
+
+  feet_contact_cfg = ContactSensorCfg(
+    name="feet_contact",
+    primary=ContactMatch(
+        mode="geom",
+        pattern=r"^(left_foot_collision|right_foot_collision)$",
+        entity="robot",
+    ),
+    secondary=ContactMatch(mode="body", pattern="terrain"),
+    fields=("found", "force"),
+    reduce="netforce",
+    num_slots=1,
+    track_air_time=True,
+  )
+
   ##
   # Observations
   ##
@@ -101,7 +137,7 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
   # 7. dof_vel (12)
   # 8. previous actions (12)
 
-  policy_terms = {
+  actor_terms = {
     "projected_gravity": ObservationTermCfg(
       func=mdp.projected_gravity,
       noise=GaussianNoiseCfg(mean=0.0, std=0.01)
@@ -137,7 +173,7 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
   }
 
   # Critic Order
-  # 1. **policy_terms (47)
+  # 1. **actor_terms (47)
   # 2. Base mass + CoM offsets (4)
   # 3. Base linear velocity (3)
   # 4. Base height above terrain (1)
@@ -145,7 +181,7 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
   # 6. Applied push torque on trunk x 0.5 (3)
 
   critic_terms = {
-    **policy_terms,
+    **actor_terms,
     "base_mass_scaled": ObservationTermCfg(
       func=mdp.com_body_mass,
     ),
@@ -173,8 +209,8 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
   }
 
   observations = {
-    "policy": ObservationGroupCfg(
-      terms=policy_terms,
+    "actor": ObservationGroupCfg(
+      terms=actor_terms,
       concatenate_terms=True,
       enable_corruption=True,
     ),
@@ -329,7 +365,7 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
     # ------------------------------------------------------------------
     "tracking_lin_vel": RewardTermCfg(
       func=mdp.track_linear_velocity,
-      weight=2.5,
+      weight=3.0,
       params={
         "command_name": "twist",
         "asset_cfg": _robot_cfg,
@@ -338,12 +374,24 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
     ),
     "tracking_ang_vel": RewardTermCfg(
       func=mdp.track_angular_velocity,
-      weight=2.5,
+      weight=3.0,
       params={
         "command_name": "twist",
         "asset_cfg": _robot_cfg,
         "std": 0.25,
       },
+    ),
+    "angular_velocity_penalty": RewardTermCfg(
+      func=mdp.angular_velocity_penalty,
+      weight=-0.2,
+      params={
+        "sensor_name": "robot/angular-velocity"
+      }
+    ),
+    "self_collision_cost": RewardTermCfg(
+        func=mdp.self_collision_cost,
+        weight=-1.0,
+        params={"sensor_name": self_collision_cfg.name},
     ),
 
     "upright": RewardTermCfg(
@@ -351,7 +399,7 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
       weight=1.0,
       params={
         "std": math.sqrt(0.2),
-        "asset_cfg": SceneEntityCfg("robot", body_names=()),  # Set per-robot.
+        "asset_cfg": SceneEntityCfg("robot", body_names=("Trunk")),
       },
     ),
     "dof_pos_limits": RewardTermCfg(func=mdp.joint_pos_limits, weight=-1.0),
@@ -379,6 +427,37 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
       weight=-0.002,
       params={"asset_cfg": _leg_joints_cfg},
     ),
+    "feet_slip": RewardTermCfg(
+      func=mdp.feet_slip,
+      weight=-0.1,
+      params={
+        "sensor_name": feet_contact_cfg.name,
+        "command_name": "twist",
+        "command_threshold": 0.1,
+        "asset_cfg": _feet_cfg,  # SceneEntityCfg("robot", body_names=FOOT_BODY_NAMES)
+      },
+    ),
+
+    "foot_roll_penalty": RewardTermCfg(
+      func=mdp.feet_roll_l2,
+      weight=-0.05,
+      params={"asset_cfg": _robot_cfg},
+    ),
+    "feet_distance": RewardTermCfg(
+      func=mdp.feet_distance_exp,
+      weight=-0.1,
+      params={"asset_cfg": _robot_cfg},
+    ),
+    "feet_swing": RewardTermCfg(
+      func=mdp.feet_swing,
+      weight=3,
+      params={
+        "sensor_name": feet_contact_cfg.name,
+        "command_name": "twist",
+        "command_threshold": 0.1,
+        "gait_frequency": 1.00,
+      },
+    ),
   }
 
   ##
@@ -391,6 +470,13 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
       func=mdp.bad_orientation,
       params={"limit_angle": math.radians(70.0)},
     ),
+    "illegal_contact": TerminationTermCfg(
+        func=mdp.illegal_contact,
+        params={
+          "sensor_name": "illegal_contact",
+          "force_threshold": 10.0
+        },
+    ),
   }
 
   return ManagerBasedRlEnvCfg(
@@ -398,7 +484,7 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
         num_envs=num_envs,
         entities={"robot": get_t1_robot_cfg()},
         terrain=TerrainEntityCfg(terrain_type="plane"),
-        sensors=(terrain_scan,)
+        sensors=(terrain_scan, self_collision_cfg, illegal_contact_cfg, feet_contact_cfg)
       ),
       observations=observations,
       actions=actions,

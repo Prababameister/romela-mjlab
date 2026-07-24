@@ -253,7 +253,7 @@ def feet_clearance(
     f"feet_clearance requires a TerrainHeightSensor, got {type(height_sensor).__name__}"
   )
   foot_height = height_sensor.data.heights  # [B, F]
-  foot_vel_xy = asset.data.site_lin_vel_w[:, asset_cfg.site_ids, :2]  # [B, F, 2]
+  foot_vel_xy = asset.data.site_link_vel_w[:, asset_cfg.site_ids, :2]  # [B, F, 2]
   vel_norm = torch.norm(foot_vel_xy, dim=-1)  # [B, F]
   delta = torch.abs(foot_height - target_height)  # [B, F]
   cost = torch.sum(delta * vel_norm, dim=1)  # [B]
@@ -266,6 +266,149 @@ def feet_clearance(
       active = (total_command > command_threshold).float()
       cost = cost * active
   return cost
+
+
+def feet_vel_z_l2(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+    """Penalise vertical foot velocity (discourages stamping/bouncing feet)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    foot_vel_z = asset.data.body_link_vel_w[:, asset_cfg.body_ids, 2]
+    return torch.sum(torch.square(foot_vel_z), dim=-1)
+
+
+def feet_roll_l2(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+    """Penalise foot roll angle. Encourages flat foot contact."""
+    from mjlab.utils.lab_api.math import euler_xyz_from_quat
+    asset: Entity = env.scene[asset_cfg.name]
+    foot_quat = asset.data.body_com_quat_w[:, asset_cfg.body_ids, :]  # [num_envs, 2, 4]
+    num_envs, num_feet = foot_quat.shape[:2]
+    roll, _, _ = euler_xyz_from_quat(foot_quat.reshape(-1, 4))
+    # Wrap to [-pi, pi]
+    roll = (roll.reshape(num_envs, num_feet) + torch.pi) % (2 * torch.pi) - torch.pi
+    return torch.sum(torch.square(roll), dim=-1)
+
+
+def feet_yaw_diff(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+    """Penalise difference in yaw between left and right feet.
+    Encourages the feet to point in the same direction.
+    Assumes body_ids order: [left_foot, right_foot].
+    """
+    from mjlab.utils.lab_api.math import euler_xyz_from_quat
+    asset: Entity = env.scene[asset_cfg.name]
+    foot_quat = asset.data.body_com_quat_w[:, asset_cfg.body_ids, :]
+    num_envs, num_feet = foot_quat.shape[:2]
+    _, _, yaw = euler_xyz_from_quat(foot_quat.reshape(-1, 4))
+    yaw = (yaw.reshape(num_envs, num_feet) + torch.pi) % (2 * torch.pi) - torch.pi
+    diff = (yaw[:, 1] - yaw[:, 0] + torch.pi) % (2 * torch.pi) - torch.pi
+    return torch.square(diff)
+
+
+def feet_yaw_mean(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+    """Penalise mean foot yaw misaligned with base yaw.
+    Encourages feet to point in the direction the base is facing.
+    """
+    from mjlab.utils.lab_api.math import euler_xyz_from_quat
+    asset: Entity = env.scene[asset_cfg.name]
+    foot_quat = asset.data.body_com_quat_w[:, asset_cfg.body_ids, :]
+    num_envs, num_feet = foot_quat.shape[:2]
+    _, _, yaw_feet = euler_xyz_from_quat(foot_quat.reshape(-1, 4))
+    yaw_feet = (yaw_feet.reshape(num_envs, num_feet) + torch.pi) % (2 * torch.pi) - torch.pi
+
+    _, _, yaw_base = euler_xyz_from_quat(asset.data.root_link_quat_w)
+    yaw_diff = torch.abs(yaw_feet[:, 1] - yaw_feet[:, 0])
+    yaw_mean = yaw_feet.mean(dim=-1) + torch.pi * (yaw_diff > torch.pi).float()
+
+    err = (yaw_base - yaw_mean + torch.pi) % (2 * torch.pi) - torch.pi
+    return torch.square(err)
+
+
+def feet_distance_exp(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg,
+    ref_distance: float = 0.5,
+    sigma: float = 0.01,
+) -> torch.Tensor:
+    """Exponential reward for correct lateral foot separation.
+
+    Peaks when the lateral distance between feet matches ref_distance.
+    Assumes body_ids order: [left_foot, right_foot].
+    """
+    from mjlab.utils.lab_api.math import euler_xyz_from_quat
+    asset: Entity = env.scene[asset_cfg.name]
+    foot_pos = asset.data.body_com_pos_w[:, asset_cfg.body_ids, :]  # [num_envs, 2, 3]
+    _, _, base_yaw = euler_xyz_from_quat(asset.data.root_link_quat_w)
+    # Lateral distance projected onto base frame y-axis
+    delta = foot_pos[:, 1, :] - foot_pos[:, 0, :]  # right - left [num_envs, 3]
+    lateral = (
+        torch.cos(base_yaw) * delta[:, 1]
+        - torch.sin(base_yaw) * delta[:, 0]
+    )
+    return torch.exp(-torch.square(torch.abs(lateral) - ref_distance) / sigma)
+
+
+class feet_swing:
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+        self.gait_phase = torch.zeros(env.num_envs, device=env.device, dtype=torch.float32)
+        self.step_dt = env.step_dt
+
+    def __call__(
+        self,
+        env: ManagerBasedRlEnv,
+        sensor_name: str,
+        command_name: str,
+        command_threshold: float = 0.1,
+        gait_frequency: float = 1.25,
+    ) -> torch.Tensor:
+        sensor: ContactSensor = env.scene[sensor_name]
+        assert sensor.data.found is not None
+        in_contact = sensor.data.found > 0  # [B, 2]
+
+        command = env.command_manager.get_command(command_name)
+        assert command is not None
+        active = (
+            torch.norm(command[:, :2], dim=1) + torch.abs(command[:, 2])
+        ) > command_threshold  # [B]
+
+        # Always advance phase unconditionally
+        self.gait_phase = torch.fmod(
+            self.gait_phase + self.step_dt * gait_frequency, 1.0
+        )
+
+        left_should_swing  = self.gait_phase < 0.5
+        right_should_swing = self.gait_phase >= 0.5
+
+        left_contact  = in_contact[:, 0]
+        right_contact = in_contact[:, 1]
+
+        left_swing_correct   = left_should_swing  & ~left_contact
+        right_stance_correct = left_should_swing  &  right_contact
+        right_swing_correct  = right_should_swing & ~right_contact
+        left_stance_correct  = right_should_swing &  left_contact
+
+        reward = (
+            left_swing_correct.float()
+            + right_stance_correct.float()
+            + right_swing_correct.float()
+            + left_stance_correct.float()
+        ) * active.float()
+
+        # Reset phase randomly on episode termination
+        reset_ids = env.termination_manager.terminated.nonzero(as_tuple=False).flatten()
+        if len(reset_ids) > 0:
+            self.gait_phase[reset_ids] = torch.rand(len(reset_ids), device=env.device)
+
+        return reward
 
 
 class feet_swing_height:
@@ -330,25 +473,32 @@ def feet_slip(
   command_threshold: float = 0.01,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Penalize foot sliding (xy velocity while in contact)."""
   asset: Entity = env.scene[asset_cfg.name]
   contact_sensor: ContactSensor = env.scene[sensor_name]
   command = env.command_manager.get_command(command_name)
   assert command is not None
-  linear_norm = torch.norm(command[:, :2], dim=1)
-  angular_norm = torch.abs(command[:, 2])
-  total_command = linear_norm + angular_norm
-  active = (total_command > command_threshold).float()
+  active = (
+      (torch.norm(command[:, :2], dim=1) + torch.abs(command[:, 2])) > command_threshold
+  ).float()
+
   assert contact_sensor.data.found is not None
   in_contact = (contact_sensor.data.found > 0).float()  # [B, N]
-  foot_vel_xy = asset.data.site_lin_vel_w[:, asset_cfg.site_ids, :2]  # [B, N, 2]
-  vel_xy_norm = torch.norm(foot_vel_xy, dim=-1)  # [B, N]
-  vel_xy_norm_sq = torch.square(vel_xy_norm)  # [B, N]
+  N = in_contact.shape[1]  # should be 2
+
+  # Resolve body_ids and slice — guard against unresolved cfg
+  body_ids = asset_cfg.body_ids
+  foot_vel_xy = asset.data.body_link_vel_w[:, body_ids, :2]  # [B, N, 2]
+
+  # Sanity check shapes match before multiplying
+  assert foot_vel_xy.shape[1] == N, \
+      f"foot_vel_xy has {foot_vel_xy.shape[1]} bodies but contact sensor has {N} slots"
+
+  vel_xy_norm_sq = torch.sum(torch.square(foot_vel_xy), dim=-1)  # [B, N]
   cost = torch.sum(vel_xy_norm_sq * in_contact, dim=1) * active
+
   num_in_contact = torch.sum(in_contact)
-  mean_slip_vel = torch.sum(vel_xy_norm * in_contact) / torch.clamp(
-    num_in_contact, min=1
-  )
+  mean_slip_vel = torch.sum(torch.sqrt(vel_xy_norm_sq.clamp(min=0)) * in_contact) \
+      / torch.clamp(num_in_contact, min=1)
   env.extras["log"]["Metrics/slip_velocity_mean"] = mean_slip_vel
   return cost
 
