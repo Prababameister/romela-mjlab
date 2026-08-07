@@ -23,7 +23,6 @@ if TYPE_CHECKING:
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
 
-
 def track_linear_velocity(
   env: ManagerBasedRlEnv,
   std: float,
@@ -333,30 +332,6 @@ def feet_yaw_mean(
     return torch.square(err)
 
 
-def feet_distance_exp(
-    env: ManagerBasedRlEnv,
-    asset_cfg: SceneEntityCfg,
-    ref_distance: float = 0.5,
-    sigma: float = 0.01,
-) -> torch.Tensor:
-    """Exponential reward for correct lateral foot separation.
-
-    Peaks when the lateral distance between feet matches ref_distance.
-    Assumes body_ids order: [left_foot, right_foot].
-    """
-    from mjlab.utils.lab_api.math import euler_xyz_from_quat
-    asset: Entity = env.scene[asset_cfg.name]
-    foot_pos = asset.data.body_com_pos_w[:, asset_cfg.body_ids, :]  # [num_envs, 2, 3]
-    _, _, base_yaw = euler_xyz_from_quat(asset.data.root_link_quat_w)
-    # Lateral distance projected onto base frame y-axis
-    delta = foot_pos[:, 1, :] - foot_pos[:, 0, :]  # right - left [num_envs, 3]
-    lateral = (
-        torch.cos(base_yaw) * delta[:, 1]
-        - torch.sin(base_yaw) * delta[:, 0]
-    )
-    return torch.exp(-torch.square(torch.abs(lateral) - ref_distance) / sigma)
-
-
 class feet_swing:
     def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
         self.gait_phase = torch.zeros(env.num_envs, device=env.device, dtype=torch.float32)
@@ -473,33 +448,33 @@ def feet_slip(
   command_threshold: float = 0.01,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
+  """Penalize foot sliding (xy velocity while in contact)."""
   asset: Entity = env.scene[asset_cfg.name]
   contact_sensor: ContactSensor = env.scene[sensor_name]
   command = env.command_manager.get_command(command_name)
   assert command is not None
-  active = (
-      (torch.norm(command[:, :2], dim=1) + torch.abs(command[:, 2])) > command_threshold
-  ).float()
+
+  linear_norm = torch.norm(command[:, :2], dim=1)
+  angular_norm = torch.abs(command[:, 2])
+  active = ((linear_norm + angular_norm) > command_threshold).float()
 
   assert contact_sensor.data.found is not None
   in_contact = (contact_sensor.data.found > 0).float()  # [B, N]
-  N = in_contact.shape[1]  # should be 2
 
-  # Resolve body_ids and slice — guard against unresolved cfg
-  body_ids = asset_cfg.body_ids
-  foot_vel_xy = asset.data.body_link_vel_w[:, body_ids, :2]  # [B, N, 2]
+  # Use body link velocity indexed by body_ids — consistent with _feet_cfg
+  # which uses body_names=FOOT_BODY_NAMES. Previously used site_lin_vel_w
+  # with site_ids=slice(None) (all sites), which was wrong.
+  foot_vel_xy = asset.data.body_link_lin_vel_w[:, asset_cfg.body_ids, :2]  # [B, N, 2]
+  vel_xy_norm = torch.norm(foot_vel_xy, dim=-1)       # [B, N]
+  vel_xy_norm_sq = torch.square(vel_xy_norm)           # [B, N]
 
-  # Sanity check shapes match before multiplying
-  assert foot_vel_xy.shape[1] == N, \
-      f"foot_vel_xy has {foot_vel_xy.shape[1]} bodies but contact sensor has {N} slots"
-
-  vel_xy_norm_sq = torch.sum(torch.square(foot_vel_xy), dim=-1)  # [B, N]
   cost = torch.sum(vel_xy_norm_sq * in_contact, dim=1) * active
 
-  num_in_contact = torch.sum(in_contact)
-  mean_slip_vel = torch.sum(torch.sqrt(vel_xy_norm_sq.clamp(min=0)) * in_contact) \
-      / torch.clamp(num_in_contact, min=1)
+  mean_slip_vel = torch.sum(vel_xy_norm * in_contact) / torch.clamp(
+    torch.sum(in_contact), min=1
+  )
   env.extras["log"]["Metrics/slip_velocity_mean"] = mean_slip_vel
+
   return cost
 
 

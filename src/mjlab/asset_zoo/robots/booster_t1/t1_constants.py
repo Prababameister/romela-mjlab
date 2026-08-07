@@ -146,7 +146,9 @@ def get_t1_robot_cfg(pose_name: str = "default") -> EntityCfg:
       init_state=EntityCfg.InitialStateCfg(
           pos=_INIT_ROOT_POS,
           rot=_INIT_ROOT_ROT,
-          joint_pos=_build_default_joint_angles(pose_name),
+          joint_pos={
+            **_build_default_joint_angles(pose_name),
+          },
       ),
       articulation=_ALL_ACTUATORS,
   )
@@ -162,6 +164,8 @@ LEG_JOINT_NAMES = [
     "Right_Hip_Pitch", "Right_Hip_Roll", "Right_Hip_Yaw",
     "Right_Knee_Pitch", "Right_Ankle_Pitch", "Right_Ankle_Roll",
 ]
+
+ARM_HEAD_WAIST_JOINT_NAMES = list(_ARM_HEAD_WAIST_DEFAULTS.keys())
 
 # Body names verified against the t1.xml you attached (these DO match
 # your Isaac Gym names like "Trunk"/"H1"/"AL1" -- your XML happens to

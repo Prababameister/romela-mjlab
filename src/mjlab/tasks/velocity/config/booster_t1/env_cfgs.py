@@ -15,6 +15,7 @@ from mjlab.asset_zoo.robots.booster_t1.t1_constants import (
   FOOT_GEOM_NAMES,
   ILLEGAL_CONTACT_BODY_NAMES,
   LEG_JOINT_NAMES,
+  ARM_HEAD_WAIST_JOINT_NAMES,
   get_t1_robot_cfg,
 )
 
@@ -155,8 +156,8 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
       func=mdp.gait_clock,
       params={
         "command_name": "twist",
-        "command_threshold": 0.1,
-        "gait_frequency": 1.25
+        "command_threshold": 0.05,
+        "gait_frequency": 1.0
       }
     ),
     "rel_joint_pos": ObservationTermCfg(
@@ -169,7 +170,12 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
       params={"asset_cfg": leg_joints_cfg},
       noise=GaussianNoiseCfg(mean=0.0, std=0.1)
     ),
-    "last_action": ObservationTermCfg(func=mdp.last_action)
+    "last_action": ObservationTermCfg(
+      func=mdp.last_action,
+      params={
+        "action_name": "lower_joint_pos"
+      }
+    )
   }
 
   # Critic Order
@@ -226,12 +232,18 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
   ##
 
   actions: dict[str, ActionTermCfg] = {
-    "joint_pos": mdp.JointPositionActionCfg(
+    "lower_joint_pos": mdp.JointPositionActionCfg(
       entity_name="robot",
       actuator_names=LEG_JOINT_NAMES,
       scale=0.25,
       use_default_offset=True,
-    )
+    ),
+    "upper_joint_pos": mdp.JointPositionActionCfg(
+      entity_name="robot",
+      actuator_names=ARM_HEAD_WAIST_JOINT_NAMES,
+      scale=0.0,
+      use_default_offset=True,
+    ),
   }
 
 
@@ -242,7 +254,7 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
   commands: dict[str, CommandTermCfg] = {
     "twist": UniformVelocityCommandCfg(
       entity_name="robot",
-      resampling_time_range=(3.0, 8.0),
+      resampling_time_range=(2.0, 5.0),
       rel_standing_envs=0.1,
       rel_heading_envs=0.3,
       heading_command=True,
@@ -262,6 +274,10 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
   ##
 
   events = {
+    "reset_to_default": EventTermCfg(
+        func=mdp.reset_scene_to_default,
+        mode="reset",
+    ),
     "reset_base": EventTermCfg(
       func=mdp.reset_root_state_uniform,
       mode="reset",
@@ -277,6 +293,24 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
         "position_range": (-0.05, 0.05),
         "velocity_range": (0.0, 0.0),
         "asset_cfg": SceneEntityCfg("robot", joint_names=(".*",)),
+      },
+    ),
+    "reset_arm_joints": EventTermCfg(
+      func=mdp.reset_joints_by_offset,
+      mode="reset",
+      params={
+        "position_range": (0.0, 0.0),  # no offset — exact default
+        "velocity_range": (0.0, 0.0),
+        "asset_cfg": SceneEntityCfg("robot", joint_names=ARM_HEAD_WAIST_JOINT_NAMES),
+      },
+    ),
+    "startup_arm_joints": EventTermCfg(
+      func=mdp.reset_joints_by_offset,
+      mode="startup",
+      params={
+        "position_range": (0.0, 0.0),
+        "velocity_range": (0.0, 0.0),
+        "asset_cfg": SceneEntityCfg("robot", joint_names=ARM_HEAD_WAIST_JOINT_NAMES),
       },
     ),
     "pd_gains_dr": EventTermCfg(
@@ -332,9 +366,9 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
       mode="step",
       params={
         "force_range": (-0.1, 0.1),
-        "torque_range": (-0.5, 0.5),
+        "torque_range": (-0.1, 0.1),
         "duration_s": (0.05, 0.1),
-        "cooldown_s": (2.0, 5.5),
+        "cooldown_s": (4.0, 8.0),
         "asset_cfg": SceneEntityCfg("robot", body_names=("Trunk",)),
       },
     ),
@@ -365,34 +399,37 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
     # ------------------------------------------------------------------
     "tracking_lin_vel": RewardTermCfg(
       func=mdp.track_linear_velocity,
-      weight=3.0,
+      weight=3.5,
       params={
         "command_name": "twist",
-        "asset_cfg": _robot_cfg,
-        "std": 0.25,
+        "std": math.sqrt(0.25)
       },
     ),
     "tracking_ang_vel": RewardTermCfg(
       func=mdp.track_angular_velocity,
-      weight=3.0,
+      weight=1.5,
       params={
         "command_name": "twist",
-        "asset_cfg": _robot_cfg,
-        "std": 0.25,
+        "std": math.sqrt(0.5)
       },
     ),
-    "angular_velocity_penalty": RewardTermCfg(
+    "body_ang_vel": RewardTermCfg(
       func=mdp.angular_velocity_penalty,
       weight=-0.2,
       params={
         "sensor_name": "robot/angular-velocity"
       }
     ),
-    "self_collision_cost": RewardTermCfg(
-        func=mdp.self_collision_cost,
-        weight=-1.0,
-        params={"sensor_name": self_collision_cfg.name},
+    "angular_momentum": RewardTermCfg(
+      func=mdp.angular_momentum_penalty,
+      weight=-0.1,  # Override per-robot
+      params={"sensor_name": "robot/root_angmom"},
     ),
+    # "self_collision_cost": RewardTermCfg(
+    #     func=mdp.self_collision_cost,
+    #     weight=-1.0,
+    #     params={"sensor_name": self_collision_cfg.name},
+    # ),
 
     "upright": RewardTermCfg(
       func=mdp.upright,
@@ -415,8 +452,18 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
     ),
     "joint_acc_penalty": RewardTermCfg(
       func=mdp.joint_acc_l2,
-      weight=-0.0000001,
+      weight=-0.000001,
       params={"asset_cfg": _leg_joints_cfg},
+    ),
+    "posture": RewardTermCfg(
+      func=mdp.posture,
+      weight=0.3,
+      params={
+        "asset_cfg": _leg_joints_cfg,
+        "std": {
+          ".*": 0.10
+        },
+      },
     ),
     "action_rate_penalty": RewardTermCfg(
       func=mdp.action_rate_l2,
@@ -433,19 +480,34 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
       params={
         "sensor_name": feet_contact_cfg.name,
         "command_name": "twist",
-        "command_threshold": 0.1,
+        "command_threshold": 0.05,
         "asset_cfg": _feet_cfg,  # SceneEntityCfg("robot", body_names=FOOT_BODY_NAMES)
       },
     ),
-
+    "air_time": RewardTermCfg(
+      func=mdp.feet_air_time,
+      weight=0.3,
+      params={
+        "sensor_name": feet_contact_cfg.name,
+        "threshold_min": 0.05,
+        "threshold_max": 0.5,
+        "command_name": "twist",
+        "command_threshold": 0.1,
+      },
+    ),
+    "feet_yaw_diff": RewardTermCfg(
+      func=mdp.feet_yaw_diff,
+      weight=-1.0,
+      params={"asset_cfg": _feet_cfg},
+    ),
+    "feet_yaw_mean": RewardTermCfg(
+      func=mdp.feet_yaw_mean,
+      weight=-1.0,
+      params={"asset_cfg": _feet_cfg},
+    ),
     "foot_roll_penalty": RewardTermCfg(
       func=mdp.feet_roll_l2,
-      weight=-0.05,
-      params={"asset_cfg": _robot_cfg},
-    ),
-    "feet_distance": RewardTermCfg(
-      func=mdp.feet_distance_exp,
-      weight=-0.1,
+      weight=-0.01,
       params={"asset_cfg": _robot_cfg},
     ),
     "feet_swing": RewardTermCfg(
@@ -454,9 +516,13 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
       params={
         "sensor_name": feet_contact_cfg.name,
         "command_name": "twist",
-        "command_threshold": 0.1,
-        "gait_frequency": 1.00,
+        "command_threshold": 0.05,
+        "gait_frequency": 1.0,
       },
+    ),
+    "is_terminated": RewardTermCfg(
+      func=mdp.is_terminated,
+      weight=-20.0,
     ),
   }
 
@@ -492,8 +558,11 @@ def booster_t1_velocity_env_cfg(num_envs: int = 4096) -> ManagerBasedRlEnvCfg:
       events=events,
       rewards=rewards,
       terminations=terminations,
-      episode_length_s=20.0,
-      sim=SimulationCfg(mujoco=MujocoCfg()),
+      episode_length_s=30.0,
+      sim=SimulationCfg(
+        mujoco=MujocoCfg(),
+        njmax=300,
+      ),
       decimation=4,
   )
 
