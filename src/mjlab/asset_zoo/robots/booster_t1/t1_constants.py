@@ -65,6 +65,7 @@ import mujoco
 
 from mjlab.actuator import XmlActuatorCfg
 from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
+from mjlab.actuator import BuiltinPositionActuatorCfg
 
 from mjlab.asset_zoo.robots.booster_t1.poses import resolve_pose
 
@@ -106,7 +107,7 @@ _ARM_HEAD_WAIST_DEFAULTS = {
 }
 
 # Root pose from the same keyframe: qpos = "0 0 0.665 1 0 0 0 ...".
-_INIT_ROOT_POS = (0.0, 0.0, 0.665)
+_INIT_ROOT_POS = (0.0, 0.0, 0.865)
 _INIT_ROOT_ROT = (1.0, 0.0, 0.0, 0.0)  # (w, x, y, z), identity
 
 

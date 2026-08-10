@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
 
+
 def track_linear_velocity(
   env: ManagerBasedRlEnv,
   std: float,
@@ -252,7 +253,7 @@ def feet_clearance(
     f"feet_clearance requires a TerrainHeightSensor, got {type(height_sensor).__name__}"
   )
   foot_height = height_sensor.data.heights  # [B, F]
-  foot_vel_xy = asset.data.site_link_vel_w[:, asset_cfg.site_ids, :2]  # [B, F, 2]
+  foot_vel_xy = asset.data.site_lin_vel_w[:, asset_cfg.site_ids, :2]  # [B, F, 2]
   vel_norm = torch.norm(foot_vel_xy, dim=-1)  # [B, F]
   delta = torch.abs(foot_height - target_height)  # [B, F]
   cost = torch.sum(delta * vel_norm, dim=1)  # [B]
@@ -265,125 +266,6 @@ def feet_clearance(
       active = (total_command > command_threshold).float()
       cost = cost * active
   return cost
-
-
-def feet_vel_z_l2(
-    env: ManagerBasedRlEnv,
-    asset_cfg: SceneEntityCfg,
-) -> torch.Tensor:
-    """Penalise vertical foot velocity (discourages stamping/bouncing feet)."""
-    asset: Entity = env.scene[asset_cfg.name]
-    foot_vel_z = asset.data.body_link_vel_w[:, asset_cfg.body_ids, 2]
-    return torch.sum(torch.square(foot_vel_z), dim=-1)
-
-
-def feet_roll_l2(
-    env: ManagerBasedRlEnv,
-    asset_cfg: SceneEntityCfg,
-) -> torch.Tensor:
-    """Penalise foot roll angle. Encourages flat foot contact."""
-    from mjlab.utils.lab_api.math import euler_xyz_from_quat
-    asset: Entity = env.scene[asset_cfg.name]
-    foot_quat = asset.data.body_com_quat_w[:, asset_cfg.body_ids, :]  # [num_envs, 2, 4]
-    num_envs, num_feet = foot_quat.shape[:2]
-    roll, _, _ = euler_xyz_from_quat(foot_quat.reshape(-1, 4))
-    # Wrap to [-pi, pi]
-    roll = (roll.reshape(num_envs, num_feet) + torch.pi) % (2 * torch.pi) - torch.pi
-    return torch.sum(torch.square(roll), dim=-1)
-
-
-def feet_yaw_diff(
-    env: ManagerBasedRlEnv,
-    asset_cfg: SceneEntityCfg,
-) -> torch.Tensor:
-    """Penalise difference in yaw between left and right feet.
-    Encourages the feet to point in the same direction.
-    Assumes body_ids order: [left_foot, right_foot].
-    """
-    from mjlab.utils.lab_api.math import euler_xyz_from_quat
-    asset: Entity = env.scene[asset_cfg.name]
-    foot_quat = asset.data.body_com_quat_w[:, asset_cfg.body_ids, :]
-    num_envs, num_feet = foot_quat.shape[:2]
-    _, _, yaw = euler_xyz_from_quat(foot_quat.reshape(-1, 4))
-    yaw = (yaw.reshape(num_envs, num_feet) + torch.pi) % (2 * torch.pi) - torch.pi
-    diff = (yaw[:, 1] - yaw[:, 0] + torch.pi) % (2 * torch.pi) - torch.pi
-    return torch.square(diff)
-
-
-def feet_yaw_mean(
-    env: ManagerBasedRlEnv,
-    asset_cfg: SceneEntityCfg,
-) -> torch.Tensor:
-    """Penalise mean foot yaw misaligned with base yaw.
-    Encourages feet to point in the direction the base is facing.
-    """
-    from mjlab.utils.lab_api.math import euler_xyz_from_quat
-    asset: Entity = env.scene[asset_cfg.name]
-    foot_quat = asset.data.body_com_quat_w[:, asset_cfg.body_ids, :]
-    num_envs, num_feet = foot_quat.shape[:2]
-    _, _, yaw_feet = euler_xyz_from_quat(foot_quat.reshape(-1, 4))
-    yaw_feet = (yaw_feet.reshape(num_envs, num_feet) + torch.pi) % (2 * torch.pi) - torch.pi
-
-    _, _, yaw_base = euler_xyz_from_quat(asset.data.root_link_quat_w)
-    yaw_diff = torch.abs(yaw_feet[:, 1] - yaw_feet[:, 0])
-    yaw_mean = yaw_feet.mean(dim=-1) + torch.pi * (yaw_diff > torch.pi).float()
-
-    err = (yaw_base - yaw_mean + torch.pi) % (2 * torch.pi) - torch.pi
-    return torch.square(err)
-
-
-class feet_swing:
-    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
-        self.gait_phase = torch.zeros(env.num_envs, device=env.device, dtype=torch.float32)
-        self.step_dt = env.step_dt
-
-    def __call__(
-        self,
-        env: ManagerBasedRlEnv,
-        sensor_name: str,
-        command_name: str,
-        command_threshold: float = 0.1,
-        gait_frequency: float = 1.25,
-    ) -> torch.Tensor:
-        sensor: ContactSensor = env.scene[sensor_name]
-        assert sensor.data.found is not None
-        in_contact = sensor.data.found > 0  # [B, 2]
-
-        command = env.command_manager.get_command(command_name)
-        assert command is not None
-        active = (
-            torch.norm(command[:, :2], dim=1) + torch.abs(command[:, 2])
-        ) > command_threshold  # [B]
-
-        # Always advance phase unconditionally
-        self.gait_phase = torch.fmod(
-            self.gait_phase + self.step_dt * gait_frequency, 1.0
-        )
-
-        left_should_swing  = self.gait_phase < 0.5
-        right_should_swing = self.gait_phase >= 0.5
-
-        left_contact  = in_contact[:, 0]
-        right_contact = in_contact[:, 1]
-
-        left_swing_correct   = left_should_swing  & ~left_contact
-        right_stance_correct = left_should_swing  &  right_contact
-        right_swing_correct  = right_should_swing & ~right_contact
-        left_stance_correct  = right_should_swing &  left_contact
-
-        reward = (
-            left_swing_correct.float()
-            + right_stance_correct.float()
-            + right_swing_correct.float()
-            + left_stance_correct.float()
-        ) * active.float()
-
-        # Reset phase randomly on episode termination
-        reset_ids = env.termination_manager.terminated.nonzero(as_tuple=False).flatten()
-        if len(reset_ids) > 0:
-            self.gait_phase[reset_ids] = torch.rand(len(reset_ids), device=env.device)
-
-        return reward
 
 
 class feet_swing_height:
@@ -453,28 +335,21 @@ def feet_slip(
   contact_sensor: ContactSensor = env.scene[sensor_name]
   command = env.command_manager.get_command(command_name)
   assert command is not None
-
   linear_norm = torch.norm(command[:, :2], dim=1)
   angular_norm = torch.abs(command[:, 2])
-  active = ((linear_norm + angular_norm) > command_threshold).float()
-
+  total_command = linear_norm + angular_norm
+  active = (total_command > command_threshold).float()
   assert contact_sensor.data.found is not None
   in_contact = (contact_sensor.data.found > 0).float()  # [B, N]
-
-  # Use body link velocity indexed by body_ids — consistent with _feet_cfg
-  # which uses body_names=FOOT_BODY_NAMES. Previously used site_lin_vel_w
-  # with site_ids=slice(None) (all sites), which was wrong.
-  foot_vel_xy = asset.data.body_link_lin_vel_w[:, asset_cfg.body_ids, :2]  # [B, N, 2]
-  vel_xy_norm = torch.norm(foot_vel_xy, dim=-1)       # [B, N]
-  vel_xy_norm_sq = torch.square(vel_xy_norm)           # [B, N]
-
+  foot_vel_xy = asset.data.site_lin_vel_w[:, asset_cfg.site_ids, :2]  # [B, N, 2]
+  vel_xy_norm = torch.norm(foot_vel_xy, dim=-1)  # [B, N]
+  vel_xy_norm_sq = torch.square(vel_xy_norm)  # [B, N]
   cost = torch.sum(vel_xy_norm_sq * in_contact, dim=1) * active
-
+  num_in_contact = torch.sum(in_contact)
   mean_slip_vel = torch.sum(vel_xy_norm * in_contact) / torch.clamp(
-    torch.sum(in_contact), min=1
+    num_in_contact, min=1
   )
   env.extras["log"]["Metrics/slip_velocity_mean"] = mean_slip_vel
-
   return cost
 
 
@@ -589,3 +464,60 @@ class variable_posture:
     error_squared = torch.square(current_joint_pos - desired_joint_pos)
 
     return torch.exp(-torch.mean(error_squared / (std**2), dim=1))
+
+class alternating_feet_contact:
+  """Reward alternating foot contacts to encourage walking gait.
+
+  Tracks a gait phase (0 to 1) and rewards:
+  - Left foot in air when phase is 0.0-0.5
+  - Right foot in air when phase is 0.5-1.0
+  """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    self.gait_phase = torch.zeros(env.num_envs, device=env.device, dtype=torch.float32)
+    self.gait_frequency = cfg.params.get("gait_frequency", 1.5)  # Hz
+    self.step_dt = env.step_dt
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    command_name: str,
+    command_threshold: float = 0.1,
+    gait_frequency: float = 1.5,
+  ) -> torch.Tensor:
+    contact_sensor: ContactSensor = env.scene[sensor_name]
+    command = env.command_manager.get_command(command_name)
+    assert command is not None
+
+    # Update gait phase
+    self.gait_phase = torch.fmod(self.gait_phase + self.step_dt * gait_frequency, 1.0)
+
+    # Check foot contact (assume 2 feet: left=0, right=1)
+    assert contact_sensor.data.found is not None
+    in_contact = contact_sensor.data.found > 0  # [B, 2]
+    left_contact = in_contact[:, 0]
+    right_contact = in_contact[:, 1]
+
+    # Desired: left swing (not contact) when phase 0.0-0.5, right swing when 0.5-1.0
+    left_should_swing = self.gait_phase < 0.5
+    right_should_swing = self.gait_phase >= 0.5
+
+    # Reward when foot is in air at the right time
+    left_reward = (left_should_swing & ~left_contact).float()
+    right_reward = (right_should_swing & ~right_contact).float()
+    reward = left_reward + right_reward
+
+    # Only apply when moving
+    linear_norm = torch.norm(command[:, :2], dim=1)
+    angular_norm = torch.abs(command[:, 2])
+    total_command = linear_norm + angular_norm
+    active = (total_command > command_threshold).float()
+    reward = reward * active
+
+    # Reset phase on episode reset
+    reset_ids = env.termination_manager.terminated.nonzero(as_tuple=False).flatten()
+    if len(reset_ids) > 0:
+      self.gait_phase[reset_ids] = torch.rand(len(reset_ids), device=env.device)
+
+    return reward
