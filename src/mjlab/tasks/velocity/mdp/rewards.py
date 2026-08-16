@@ -464,3 +464,60 @@ class variable_posture:
     error_squared = torch.square(current_joint_pos - desired_joint_pos)
 
     return torch.exp(-torch.mean(error_squared / (std**2), dim=1))
+
+class alternating_feet_contact:
+  """Reward alternating foot contacts to encourage walking gait.
+
+  Tracks a gait phase (0 to 1) and rewards:
+  - Left foot in air when phase is 0.0-0.5
+  - Right foot in air when phase is 0.5-1.0
+  """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    self.gait_phase = torch.zeros(env.num_envs, device=env.device, dtype=torch.float32)
+    self.gait_frequency = cfg.params.get("gait_frequency", 1.5)  # Hz
+    self.step_dt = env.step_dt
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    command_name: str,
+    command_threshold: float = 0.1,
+    gait_frequency: float = 1.5,
+  ) -> torch.Tensor:
+    contact_sensor: ContactSensor = env.scene[sensor_name]
+    command = env.command_manager.get_command(command_name)
+    assert command is not None
+
+    # Update gait phase
+    self.gait_phase = torch.fmod(self.gait_phase + self.step_dt * gait_frequency, 1.0)
+
+    # Check foot contact (assume 2 feet: left=0, right=1)
+    assert contact_sensor.data.found is not None
+    in_contact = contact_sensor.data.found > 0  # [B, 2]
+    left_contact = in_contact[:, 0]
+    right_contact = in_contact[:, 1]
+
+    # Desired: left swing (not contact) when phase 0.0-0.5, right swing when 0.5-1.0
+    left_should_swing = self.gait_phase < 0.5
+    right_should_swing = self.gait_phase >= 0.5
+
+    # Reward when foot is in air at the right time
+    left_reward = (left_should_swing & ~left_contact).float()
+    right_reward = (right_should_swing & ~right_contact).float()
+    reward = left_reward + right_reward
+
+    # Only apply when moving
+    linear_norm = torch.norm(command[:, :2], dim=1)
+    angular_norm = torch.abs(command[:, 2])
+    total_command = linear_norm + angular_norm
+    active = (total_command > command_threshold).float()
+    reward = reward * active
+
+    # Reset phase on episode reset
+    reset_ids = env.termination_manager.terminated.nonzero(as_tuple=False).flatten()
+    if len(reset_ids) > 0:
+      self.gait_phase[reset_ids] = torch.rand(len(reset_ids), device=env.device)
+
+    return reward
